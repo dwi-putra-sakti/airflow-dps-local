@@ -23,7 +23,8 @@ from modules.queries import (df__penju, df__tokoawal, df__transaction, df__cus, 
                              df__penju_today, df__artikel_status, df__tglso_, df__tglsa_, df__whtype_name, 
                              df__aging_gudang , df__fstock_wh,df__stockbz_post,df__stockbz_now,df__onbook_stock,
                              df__penju_bz,df__transaction_bz,df_tglsosa_bz, df__tracking_rm, df__tracking_do,
-                             df__date_arrival,df__detail_tracking,df__draft_pending, df__sales_pmse) 
+                             df__date_arrival,df__detail_tracking,df__draft_pending, df__sales_pmse,
+                             df__export_tracking_do) 
 from modules.proses import (save_to_sql, add_index_and_foreign_keys, clean_and_transform_data, 
                             insert_disc2_grouping, insert_margin, rename_col_py_to_sql, insert_pk,
                             get_tgl, get_stock, get_stock_data, merge_and_calculate, merge_detail, 
@@ -1747,6 +1748,102 @@ def ost_do():
     df_ostdo_=df_ostdo_.merge(df_user,how='left',on='fn_userid').drop(columns='fn_userid')
     nama_file = convert_to_local_path("/opt/share/For Alokator/Out Standing DO.xlsx")
     df_ostdo_.to_excel(f'{nama_file}',index=False)
+    return
+
+def export_tracking_do(start_pickup='2025-05-01'):
+    """
+    Export Tracking DO (DO/DM/RT sudah pickup ekspedisi, belum receive) + Tgl Buat DO
+    ke Share: /opt/share/Data Tracking Sementara/Export Tracking DO <MMDD kemarin>.xlsx
+    Pengganti alur manual EDO.csv (Power BI) + code.txt.
+    """
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from openpyxl.styles import Font, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    df, df_cus, df_qty, df_tgl, df_exp = df__export_tracking_do(start_pickup)
+
+    # Master toko: key fn_whconsiid (0 = Gudang Malang); fallback via fn_cusid jika whconsiid tidak ada
+    cus_wh = df_cus.drop_duplicates('fn_whconsiid').set_index('fn_whconsiid')
+    cus_id = df_cus.drop_duplicates('fn_cusid').set_index('fn_cusid')
+    cus_wh.loc[0, ['fc_code', 'fv_toko', 'fv_spv']] = ['Gudang Malang', 'Gudang Malang', '-']
+
+    df = df.merge(df_tgl, on='nodo', how='left')
+    df = df.merge(df_exp, on='fn_idexpadd', how='left')
+    df['toko_pengirim'] = df['fn_whconsiid'].map(cus_wh['fv_toko'])
+    for src, dst in [('fc_code', 'fc_code'), ('fv_toko', 'toko_tujuan'), ('fv_spv', 'fv_spv')]:
+        df[dst] = df['fn_whconsiid2'].map(cus_wh[src]).fillna(df['fn_cusid'].map(cus_id[src]))
+    # 1 DO bisa tercatat >1 baris (beda whconsiid2) -> ambil satu baris per DO
+    df = df.drop_duplicates('nodo')
+    df = df.merge(df_qty, left_on='nodo', right_on='fv_nodoc', how='left')
+
+    # Jangan ikutkan jika Toko Pengirim dan Toko Tujuan sama-sama Gudang Malang
+    df = df[~((df['fn_whconsiid'] == 0) & (df['fn_whconsiid2'] == 0))]
+
+    for c in ['fc_code', 'toko_pengirim', 'toko_tujuan', 'fv_spv']:
+        df[c] = df[c].str.strip()
+    df['qty_kirim'] = df['qty_kirim'].fillna(0).astype(int)
+    df['qty_terima'] = df['qty_terima'].fillna(0)
+    df['tgl_buat'] = pd.to_datetime(df['tgl_buat']).dt.normalize()
+    for c in ['fd_pickupdate', 'date_arrival', 'fd_tglreceive', 'fd_tglsistem']:
+        df[c] = pd.to_datetime(df[c], errors='coerce')
+
+    df = df.sort_values(['fd_pickupdate', 'nodo'], ascending=[False, True])
+    df = df.rename(columns={
+        'nodo': 'NO. DO/DM/RM', 'noob': 'No. OB/MT/RT', 'tgl_buat': 'Tgl Buat DO',
+        'fd_pickupdate': 'Tgl Pickup', 'fv_nameexp': 'Expedisi', 'exp_add': 'Exp Add',
+        'fc_code': 'code toko', 'toko_pengirim': 'Toko Pengerirm', 'toko_tujuan': 'Toko Tujuan',
+        'date_arrival': 'Date Datang di Toko', 'fv_noreceiving': 'No. Receive',
+        'fd_tglreceive': 'Tgl Receive', 'fd_tglsistem': 'Tgl Input Receive',
+        'fv_nosi': 'No. Resi Exp', 'nosi_add': 'No. Add Exp',
+        'qty_kirim': 'Qty Kirim', 'qty_terima': 'Qty Terima', 'fv_spv': 'SPV'})
+    cols = ['NO. DO/DM/RM', 'No. OB/MT/RT', 'Tgl Buat DO', 'Tgl Pickup', 'Expedisi', 'Exp Add',
+            'code toko', 'Toko Pengerirm', 'Toko Tujuan', 'Date Datang di Toko', 'No. Receive',
+            'Tgl Receive', 'Tgl Input Receive', 'No. Resi Exp', 'No. Add Exp',
+            'Qty Kirim', 'Qty Terima', 'SPV']
+    df = df[cols].reset_index(drop=True)
+
+    kemarin = (date.today() - timedelta(days=1)).strftime("%m%d")
+    nama_file = convert_to_local_path(f"/opt/share/Data Tracking Sementara/Export Tracking DO {kemarin}.xlsx")
+
+    # Tulis & format di memori dulu, lalu simpan sekali ke Share
+    # (aman bila file di Share sedang dibuka user lain -> tidak menyentuh file lama)
+    buffer = BytesIO()
+    df.to_excel(buffer, index=False)
+    buffer.seek(0)
+
+    # Format: header bold, border semua sel, auto-fit lebar kolom, format tanggal
+    wb = load_workbook(buffer)
+    ws = wb.active
+    bold_font = Font(bold=True)
+    side = Side(style='thin')
+    thin_border = Border(left=side, right=side, top=side, bottom=side)
+    date_cols = {i + 1 for i, c in enumerate(cols)
+                 if c in ('Tgl Buat DO', 'Tgl Pickup', 'Date Datang di Toko', 'Tgl Receive')}
+    for cell in ws[1]:
+        cell.font = bold_font
+        cell.border = thin_border
+    for row in ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=ws.max_column):
+        for cell in row:
+            cell.border = thin_border
+            if cell.column in date_cols:
+                cell.number_format = 'yyyy-mm-dd'
+    for idx, col in enumerate(cols, start=1):
+        if idx in date_cols:
+            width = max(len(col), 10)
+        else:
+            width = max([len(col)] + [len(str(v)) for v in df[col].dropna()])
+        ws.column_dimensions[get_column_letter(idx)].width = width + 2
+    ws.freeze_panes = 'A2'
+    try:
+        wb.save(nama_file)
+    except PermissionError:
+        # File sedang dibuka user lain di Share -> simpan sebagai *_NEW.xlsx
+        base, ext = os.path.splitext(nama_file)
+        nama_file = f"{base}_NEW{ext}"
+        print(f"⚠️ File sedang dibuka user lain, disimpan ke: {nama_file}")
+        wb.save(nama_file)
+    print(f"✅ Export Tracking DO ({len(df)} baris) disimpan: {nama_file}")
     return
 
 def penjualan_by_table(year):

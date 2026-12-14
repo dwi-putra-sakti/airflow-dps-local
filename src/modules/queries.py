@@ -2086,3 +2086,59 @@ def df__draft_pending(colom="*", distinct=False,
 
 
 
+def df__export_tracking_do(start_pickup='2025-05-01'):
+    """
+    Data 'Export Tracking DO' (pengganti export CSV EDO dari Power BI DPS Tracking).
+    Isi: DO/DM/RT yang sudah di-pickup ekspedisi tetapi BELUM di-receive toko
+    (fv_noreceiving IS NULL), status bukan 'T', pickup >= start_pickup.
+    Toko Pengirim = fn_whconsiid, Toko Tujuan = fn_whconsiid2 (0 = Gudang Malang).
+    """
+    query = f"""
+        SELECT
+            t.nodo, t.noob, t.fd_pickupdate, t.fv_nameexp, t.fn_idexpadd, t.fn_cusid,
+            t.fn_whconsiid, t.fn_whconsiid2, t.date_arrival,
+            t.fv_noreceiving, t.fd_tglreceive, t.fd_tglsistem,
+            COALESCE(t.fv_nosi, t.fv_nosi_sistem) AS fv_nosi, t.nosi_add
+        FROM gis_local.expedition_tracking_pb t
+        WHERE t.fv_noreceiving IS NULL
+          AND COALESCE(t.fc_status, '') <> 'T'
+          AND t.nodo IS NOT NULL
+          AND t.fd_pickupdate >= '{start_pickup}'
+    """
+    query_cus = """
+        SELECT fn_whconsiid, fn_cusid, fc_code, fv_toko, fv_spv
+        FROM gis_local.customers_pb
+    """
+    year_start = int(str(start_pickup)[:4])
+    years = range(year_start, date.today().year + 1)
+    query_qty = " UNION ALL ".join(
+        f"SELECT fv_nodoc, fn_qty, fn_qtyterima FROM gis_local.expedition_tracking_dtl_pb_{y}"
+        for y in years
+    )
+    query_qty = f"""
+        SELECT fv_nodoc, SUM(fn_qty) AS qty_kirim, SUM(fn_qtyterima) AS qty_terima
+        FROM ({query_qty}) d GROUP BY fv_nodoc
+    """
+    with get_engine('imp') as engine:
+        df = pd.read_sql(query, engine).drop_duplicates()
+        df_cus = pd.read_sql(query_cus, engine)
+        df_qty = pd.read_sql(query_qty, engine)
+
+    nodo_in = list_to_sql_in(df, 'nodo')
+    query_tgl = f"""
+        SELECT fc_nodoc AS nodo, fd_date AS tgl_buat FROM gis_db.domst_tb WHERE fc_nodoc IN ({nodo_in})
+        UNION ALL
+        SELECT fv_noretur, fd_tgltransaksi FROM gis_db.t_returmst WHERE fv_noretur IN ({nodo_in})
+        UNION ALL
+        SELECT fv_noretur, fd_tgltransaksi FROM gis_db.t_returbzmst WHERE fv_noretur IN ({nodo_in})
+        UNION ALL
+        SELECT fv_nomutasi, fd_tgltransaksi FROM gis_db.t_mutasimst WHERE fv_nomutasi IN ({nodo_in})
+        UNION ALL
+        SELECT fv_nomutasi, fd_tgltransaksi FROM gis_db.t_mutasibzmst WHERE fv_nomutasi IN ({nodo_in})
+    """
+    with get_engine('write') as engine:
+        df_tgl = pd.read_sql(query_tgl, engine).drop_duplicates('nodo')
+        df_exp = pd.read_sql("SELECT fn_idexp AS fn_idexpadd, fv_nameexp AS exp_add FROM gis_db.expedition_tb", engine)
+
+    return df, df_cus, df_qty, df_tgl, df_exp
+

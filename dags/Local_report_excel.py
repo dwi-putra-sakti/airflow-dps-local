@@ -7,7 +7,8 @@ sys.path.append("/opt/airflow/src")
 
 from main import (md_artikel_size, md_artikel_size2, mini_consigment_sales, ost_ob,ost_do,
                   stock_borken_aging,master_gudang,md_artikel_size_26,fstok_gudang, 
-                  penjualan_by_table, md_status_artikel, stock_by_artikel)
+                  penjualan_by_table, md_status_artikel, stock_by_artikel,
+                  export_tracking_do)
 import os
 from dotenv import load_dotenv
 import pendulum
@@ -105,8 +106,14 @@ with DAG(
             task_id='stock_by_artikel_task',
             python_callable=stock_by_artikel,
             op_args=[],)
+
+    export_tracking_do_ = PythonOperator(
+            task_id='export_tracking_do_task',
+            python_callable=export_tracking_do,
+            op_args=[],)
     
     ( out_standing_ob >> 
      out_standing_do >> stock_borken_aging >> master_gudang  
      >> mini_consigment_task_26 >> fstok_gudang >> stock_artsize_md2 >> penjualan_by_table
-     >> md_status_artikel >> stock_artsize_md26 >> stock_by_artikel_)
+     >> md_status_artikel >> stock_artsize_md26 >> stock_by_artikel_
+     >> export_tracking_do_)
