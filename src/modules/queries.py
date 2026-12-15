@@ -137,6 +137,27 @@ def df__customers_pb_(colom,distinct=False,where=''):
         df = pd.read_sql(query, engine)
     return df
 
+def df__toko_label():
+    """
+    Label 'Toko' per fn_whconsiid untuk laporan.
+    Utama dari customers_pb ("kode - toko - kota"); gudang yang tidak ada di customers_pb
+    (atau labelnya NULL) diisi dari warehouseconsi_tb ("kode gudang - nama gudang").
+    """
+    df_cus = df__customers_pb_('fn_whconsiid, concat(fc_code," - ", fv_toko," - ",fv_kota) Toko')
+    df_cus = df_cus.dropna(subset=['fn_whconsiid']).drop_duplicates(subset=['fn_whconsiid'])
+    df_cus['fn_whconsiid'] = df_cus['fn_whconsiid'].astype('int64')
+
+    with get_engine('write') as engine:
+        df_wh = pd.read_sql(
+            "SELECT fn_whconsiid, concat(fv_whconsicode, ' - ', fv_whconsiname) Toko FROM warehouseconsi_tb",
+            engine,
+        )
+    df_wh['fn_whconsiid'] = df_wh['fn_whconsiid'].astype('int64')
+
+    df = df_cus.merge(df_wh, on='fn_whconsiid', how='outer', suffixes=('', '_wh'))
+    df['Toko'] = df['Toko'].combine_first(df['Toko_wh'])
+    return df[['fn_whconsiid', 'Toko']]
+
 def df__customers_pb(tabel):
     query = f'''
         SELECT {tabel} FROM gis_local.customers_pb
@@ -258,6 +279,30 @@ def df__cus_user():
     with get_engine('write') as engine:  # Menggunakan context manager dengan with
         df = pd.read_sql(query, engine)
     return df
+
+def df__first_sale_artikel(start_year=2024):
+    """Tanggal pertama kali terjual per artikel (fv_barcode) dari pb_penjualan_<tahun> + pb_penjualan_today."""
+    tables = [f'pb_penjualan_{y}' for y in range(start_year, datetime.now().year + 1)] + ['pb_penjualan_today']
+    frames = []
+    with get_engine('imp') as engine:
+        for tbl in tables:
+            query = f'''
+                SELECT b.fv_barcode AS artikel, MIN(a.fd_tgltrx) AS tgl_pertama_terjual
+                FROM gis_local.{tbl} a
+                JOIN gis_local.artikel_pb b ON a.fv_artsizecode = b.fv_artsizecode
+                WHERE a.fn_jualpersize > 0
+                GROUP BY b.fv_barcode
+            '''
+            try:
+                frames.append(pd.read_sql(query, engine))
+            except Exception as e:
+                print(f"[WARN] Lewati {tbl} untuk tgl pertama terjual: {e}", flush=True)
+    if not frames:
+        return pd.DataFrame(columns=['artikel', 'tgl_pertama_terjual'])
+    df = pd.concat(frames, ignore_index=True)
+    df['artikel'] = df['artikel'].astype(str)
+    df['tgl_pertama_terjual'] = pd.to_datetime(df['tgl_pertama_terjual'], errors='coerce')
+    return df.groupby('artikel', as_index=False)['tgl_pertama_terjual'].min()
 
 def df__pb_penjualan_(year):
     query = f'''SELECT
@@ -957,16 +1002,29 @@ def get_monthly_sales_data(start_year, end_year):
     combined_sales = combined_sales.groupby(['fn_whconsiid', 'fv_artsizecode'], as_index=False).sum()
     return combined_sales
 
-def df__retur(start_year):
+def df__retur(start_year, end_year=None):
+    if end_year is None:
+        end_year = start_year
     query_toko_awal = f''' 
-
-        SELECT fn_whconsiid, a.fv_artsizecode, IFNULL(SUM(a.fn_qtykirim), 0) * -1 AS qty
-        FROM t_returdtl a
-        INNER JOIN t_returmst b ON a.fv_noretur=b.fv_noretur
-        WHERE a.fv_noretur LIKE 'RT%%'
-        AND (b.fd_tgltransaksi between '{start_year}-01-01 00:00:00' and '{start_year}-12-31 23:59:59' )
-        GROUP BY a.fv_artsizecode
-        '''
+        SELECT fn_whconsiid, fv_artsizecode, IFNULL(SUM(fn_qtykirim), 0) * -1 AS qty
+        FROM (
+            SELECT b.fn_whconsiid, a.fv_artsizecode, a.fn_qtykirim
+            FROM t_returdtl a
+            INNER JOIN t_returmst b ON a.fv_noretur=b.fv_noretur
+            WHERE a.fv_noretur LIKE 'RT%%'
+              AND b.fc_status <> 'F'
+              AND a.fc_status <> 'F'
+              AND (b.fd_tgltransaksi BETWEEN '{start_year}-01-01 00:00:00' AND '{end_year}-12-31 23:59:59')
+            UNION ALL
+            SELECT b.fn_whconsiid, a.fv_artsizecode, a.fn_qtykirim
+            FROM t_returbzdtl a
+            INNER JOIN t_returbzmst b ON a.fv_noretur=b.fv_noretur
+            WHERE b.fc_status <> 'F'
+              AND a.fc_status <> 'F'
+              AND (b.fd_tgltransaksi BETWEEN '{start_year}-01-01 00:00:00' AND '{end_year}-12-31 23:59:59')
+        ) sub
+        GROUP BY fn_whconsiid, fv_artsizecode
+    '''
     with get_engine('write') as engine_read:
         df = pd.read_sql(query_toko_awal, engine_read)
     return df
@@ -1145,6 +1203,7 @@ def df__rtt():
         FROM     t_receivingmst a
         INNER JOIN t_receivingdtl b ON a.fv_noreceiving = b.fv_noreceiving
         WHERE a.fc_status <> 'F'
+        AND a.fv_noreceiving LIKE 'RC%%'
         AND (a.fd_tglsistem BETWEEN '{today_str} 00:00:00' and '{today_str} 23:59:00')
         union all
     SELECT 
@@ -1551,14 +1610,20 @@ def df__otsdo():
     year = today.year
     with get_engine('write') as engine:
         query= f'''SELECT 
-        a.fc_nodoc ,fv_artsizecode, sum(fn_qty) fn_qty, fd_date, b.fc_status, fn_whconsiid, b.fd_dateinput
+        a.fc_nodoc ,fv_artsizecode, sum(fn_qty) fn_qty, fd_date, b.fc_status, fn_whconsiid, b.fd_dateinput, c.fn_userid
         FROM dodtl_tb a 
         inner join domst_tb b on a.fc_nodoc=b.fc_nodoc
         inner join t_ordermst c on b.fc_noreff=fv_noorder
         left join t_receivingmst d on b.fc_nodoc=d.fc_nosj
-        left join warehouseconsi_tb e on c.fn_cusid=e.fn_cusid
-        where  fv_noreceiving is null and fd_date > '{year}-01-01 00:00:00'and b.fc_status="F" 
-        group by fn_whconsiid, fv_artsizecode, fd_date 
+        -- DO/order tidak menyimpan gudang tujuan, jadi gudang diambil dari customer.
+        -- Satu customer bisa punya >1 gudang (mis. gudang uji coba lama + gudang baru);
+        -- ambil satu gudang saja (yang terbaru) agar DO tidak terhitung dobel.
+        left join (
+            SELECT fn_cusid, MAX(fn_whconsiid) fn_whconsiid
+            FROM warehouseconsi_tb GROUP BY fn_cusid
+        ) e on c.fn_cusid=e.fn_cusid
+        where  fv_noreceiving is null and fd_date > '{year}-01-01 00:00:00'and b.fc_status="F"
+        group by fn_whconsiid, fv_artsizecode, fd_date, c.fn_userid 
         '''
         df= pd.read_sql(query, engine)
     return df
@@ -1608,14 +1673,14 @@ def df__otsdm():
     year = today.year
     with get_engine('write') as engine:
         query= f'''SELECT 
-            a.fc_nodoc ,fv_artsizecode, sum(fn_qty) fn_qty, fd_date, b.fc_status, fn_whconsiid, fn_whconsiid2
+            a.fc_nodoc ,fv_artsizecode, sum(fn_qty) fn_qty, fd_date, b.fc_status, fn_whconsiid, fn_whconsiid2, c.fn_userid
             FROM dodtl_tb a 
             inner join domst_tb b on a.fc_nodoc=b.fc_nodoc
             inner join t_mutasimst c on b.fc_noreff=c.fv_nomutasi
             left join t_receivingmst d on b.fc_nodoc=d.fc_nosj
             where  fv_noreceiving is null and fd_date > '{year}-01-01 00:00:00'
             and b.fc_status="F" 
-            group by fn_whconsiid, fv_artsizecode, fd_date  
+            group by fn_whconsiid, fv_artsizecode, fd_date, c.fn_userid  
         '''
         df= pd.read_sql(query, engine)
     return df

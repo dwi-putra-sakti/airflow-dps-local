@@ -23,8 +23,8 @@ from modules.queries import (df__penju, df__tokoawal, df__transaction, df__cus, 
                              df__penju_today, df__artikel_status, df__tglso_, df__tglsa_, df__whtype_name, 
                              df__aging_gudang , df__fstock_wh,df__stockbz_post,df__stockbz_now,df__onbook_stock,
                              df__penju_bz,df__transaction_bz,df_tglsosa_bz, df__tracking_rm, df__tracking_do,
-                             df__date_arrival,df__detail_tracking,df__draft_pending, df__sales_pmse,
-                             df__export_tracking_do) 
+                             df__date_arrival,df__detail_tracking,df__draft_pending, df__sales_pmse, df__toko_label,
+                             df__export_tracking_do, df__first_sale_artikel)
 from modules.proses import (save_to_sql, add_index_and_foreign_keys, clean_and_transform_data, 
                             insert_disc2_grouping, insert_margin, rename_col_py_to_sql, insert_pk,
                             get_tgl, get_stock, get_stock_data, merge_and_calculate, merge_detail, 
@@ -33,7 +33,7 @@ from modules.proses import (save_to_sql, add_index_and_foreign_keys, clean_and_t
                             sls_disctok, proc_pivot_table_n, add_ornal,ensure_stock_columns,
                             get_penjualan_tabel,get_stock_transit,
                             proc_add_aging,proc_pivot_table,get_stock_data_parquet,get_nodo_tglreceive,
-                            convert_to_local_path)
+                            convert_to_local_path, delete_stale_customers_pb)
 
 def margin_tb(year):
     df_trx, df_artimp, df_artred, df_atrxu, df_mrgincat, df_mrgin = fetch_data_margin(year)
@@ -221,6 +221,16 @@ def merge_stock_by_date(tgl_input):
         df.to_parquet(output_file, engine="pyarrow", index=False)
         
         print(f"✅ Berhasil! Parquet saved: {output_file}")
+
+        # Khusus akhir Desember (dt.month == 12): simpan juga sebagai bulan=13 pada tahun berjalan
+        # sebagai saldo akhir Desember (stock_at) untuk sales_thru & Power BI
+        if dt.month == 12:
+            m13_path = os.path.join(parquet_base_out, f"tahun={dt.year}", "bulan=13")
+            os.makedirs(m13_path, exist_ok=True)
+            m13_file = os.path.join(m13_path, "stock.parquet")
+            df.to_parquet(m13_file, engine="pyarrow", index=False)
+            print(f"✅ Berhasil! Parquet saldo akhir Desember (bulan=13) saved: {m13_file}")
+
         return output_file
 
     except Exception as e:
@@ -1092,7 +1102,7 @@ def summary_stock_artikel():
         stock_store_col = stock_cols[-1]
 
     sales_col = 'total sales qty all time'
-    required_cols = ['artikel', 'status', stock_store_col, 'stock gudang', sales_col]
+    required_cols = ['artikel', 'status', stock_store_col, 'stock gudang','Stock Transit', sales_col]
     missing_cols = [c for c in required_cols if c not in header_cols]
     if missing_cols:
         raise KeyError(f"Kolom wajib tidak ditemukan di {excel_path}: {missing_cols}")
@@ -1107,7 +1117,7 @@ def summary_stock_artikel():
     gc.collect()
 
     df = df.dropna(subset=['artikel'])
-    for num_col in (stock_store_col, 'stock gudang', sales_col):
+    for num_col in (stock_store_col, 'stock gudang','Stock Transit', sales_col):
         df[num_col] = pd.to_numeric(df[num_col], errors='coerce').fillna(0)
 
     df_summary = (
@@ -1116,12 +1126,14 @@ def summary_stock_artikel():
             'status': 'first',
             stock_store_col: 'sum',
             'stock gudang': 'sum',
+            'Stock Transit': 'sum',
             sales_col: 'sum',
         })
         .rename(columns={
             'status': 'condition',
             stock_store_col: 'Store',
             'stock gudang': 'Warehouse',
+            'Stock Transit': 'Stock Transit',
             sales_col: 'sales',
         })
     )
@@ -1166,9 +1178,16 @@ def summary_stock_artikel():
     for num_col in ('gross', 'net'):
         df_summary[num_col] = pd.to_numeric(df_summary[num_col], errors='coerce').fillna(0)
 
-    df_summary = df_summary[['artikel', 'condition', 'Store', 'Warehouse', 'sales', 'rating', 'gross', 'net', 'event']]
+    # Tanggal pertama kali terjual per artikel
+    df_first = df__first_sale_artikel()
+    df_summary = pd.merge(df_summary, df_first, on='artikel', how='left')
+    df_summary['tgl_pertama_terjual'] = df_summary['tgl_pertama_terjual'].dt.date
+    del df_first
+    gc.collect()
 
-    for col in ('Store', 'Warehouse', 'sales', 'gross', 'net'):
+    df_summary = df_summary[['artikel', 'condition', 'Store', 'Warehouse', 'Stock Transit', 'sales', 'rating', 'gross', 'net', 'event', 'tgl_pertama_terjual']]
+
+    for col in ('Store', 'Warehouse', 'Stock Transit', 'sales', 'gross', 'net'):
         if (df_summary[col] % 1 == 0).all():
             df_summary[col] = df_summary[col].astype('int64')
 
@@ -1184,7 +1203,8 @@ def summary_stock_artikel():
     print(
         f"✅ Summary stock artikel tersimpan: {output_path} "
         f"({len(df_summary):,} artikel | Store={df_summary['Store'].sum():,.0f} | "
-        f"Warehouse={df_summary['Warehouse'].sum():,.0f} | sales={df_summary['sales'].sum():,.0f})",
+        f"Warehouse={df_summary['Warehouse'].sum():,.0f} | Stock Transit={df_summary['Stock Transit'].sum():,.0f} | "
+        f"sales={df_summary['sales'].sum():,.0f})",
         flush=True,
     )
     del df_summary
@@ -1378,10 +1398,11 @@ def stock_borken_aging():
 
     # Export Detail Pendingan
     df_art = df__artikel_pb("fv_artsizecode,fv_barcode, fv_sizename, fv_configname")
-    df_cus = df__customers_pb_('fn_whconsiid, concat(fc_code," - ", fv_toko," - ",fv_kota) Toko', distinct=False, where='')
+    # Label toko: customers_pb, fallback ke warehouseconsi_tb untuk gudang yang belum ada di customers_pb
+    df_toko = df__toko_label()
 
     df_combined_export = df_art.merge(df_combined, how='right', on='fv_artsizecode')
-    df_combined_export = df_cus.merge(df_combined_export, how='right', on='fn_whconsiid')
+    df_combined_export = df_toko.merge(df_combined_export, how='right', on='fn_whconsiid')
 
     excel_path = convert_to_local_path('/opt/share/For Alokator/Detail Pendingan.xlsx')
     df_combined_export.to_excel(excel_path, index=False)
@@ -1420,8 +1441,7 @@ def stock_borken_aging():
         pivot_table = proc_pivot_table(df_processed)
         
         # 2. Join dengan data customer / toko
-        df_cus = df__customers_pb_('fn_whconsiid, concat(fc_code," - ", fv_toko," - ",fv_kota) Toko', distinct=False, where='')
-        pivot_table = pivot_table.merge(df_cus, how='left', on='fn_whconsiid')
+        pivot_table = pivot_table.merge(df_toko, how='left', on='fn_whconsiid')
         
         # 3. Hitung Aging Tahun
         pivot_table['tahun_float'] = pivot_table['aging'] / 365
@@ -2002,6 +2022,8 @@ def upsert_customers_pb():
     df_user=pd.merge(df_user,emp_tb[['fn_userid','fv_nameemployees']],on='fn_userid',how='left')
     df_user['fn_cusid']=df_user['fn_cusid'].astype(int)
     df=pd.merge(df,df_user[['fn_cusid','fv_nameemployees']],on='fn_cusid',how='left')
+    # Customer bisa punya >1 gudang (mis. gudang uji coba lama + gudang baru): pertahankan gudang terbaru
+    df=df.sort_values('fn_whconsiid', ascending=False, na_position='last', kind='stable')
     df=df.drop_duplicates(subset=['fn_cusid'], keep='first')
     df=df.loc[~df['fn_whconsiid'].duplicated() | df['fn_whconsiid'].isna()]
     df=pd.merge(df, df_excel, on='fn_cusid', how='left')
@@ -2057,6 +2079,7 @@ def upsert_customers_pb():
     df = df.astype(object).where(pd.notnull(df), None)
     
     upsert_data('imp',table_name,df, primary_key='fn_whconsiid')
+    delete_stale_customers_pb(df)
 
 def upsert_tgl_so_sa():
     df=df__tglsa_()
