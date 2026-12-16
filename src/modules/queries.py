@@ -2154,9 +2154,10 @@ def df__draft_pending(colom="*", distinct=False,
 def df__export_tracking_do(start_pickup='2025-05-01'):
     """
     Data 'Export Tracking DO' (pengganti export CSV EDO dari Power BI DPS Tracking).
-    Isi: DO/DM/RT yang sudah di-pickup ekspedisi tetapi BELUM di-receive toko
-    (fv_noreceiving IS NULL), status bukan 'T', pickup >= start_pickup.
-    Toko Pengirim = fn_whconsiid, Toko Tujuan = fn_whconsiid2 (0 = Gudang Malang).
+    Isi: hanya DO yang sudah di-pickup ekspedisi tetapi BELUM di-receive toko
+    (fv_noreceiving IS NULL + dicek ulang ke tabel receiving gis_db saat export),
+    status bukan 'T', pickup >= start_pickup.
+    Toko Pengirim = fn_whconsiid, Toko Tujuan = fn_whconsiid2 (0 = Gudang Malang / toko putus).
     """
     query = f"""
         SELECT
@@ -2167,7 +2168,7 @@ def df__export_tracking_do(start_pickup='2025-05-01'):
         FROM gis_local.expedition_tracking_pb t
         WHERE t.fv_noreceiving IS NULL
           AND COALESCE(t.fc_status, '') <> 'T'
-          AND t.nodo IS NOT NULL
+          AND t.nodo LIKE 'DO%%'
           AND t.fd_pickupdate >= '{start_pickup}'
     """
     query_cus = """
@@ -2192,18 +2193,22 @@ def df__export_tracking_do(start_pickup='2025-05-01'):
     nodo_in = list_to_sql_in(df, 'nodo')
     query_tgl = f"""
         SELECT fc_nodoc AS nodo, fd_date AS tgl_buat FROM gis_db.domst_tb WHERE fc_nodoc IN ({nodo_in})
-        UNION ALL
-        SELECT fv_noretur, fd_tgltransaksi FROM gis_db.t_returmst WHERE fv_noretur IN ({nodo_in})
-        UNION ALL
-        SELECT fv_noretur, fd_tgltransaksi FROM gis_db.t_returbzmst WHERE fv_noretur IN ({nodo_in})
-        UNION ALL
-        SELECT fv_nomutasi, fd_tgltransaksi FROM gis_db.t_mutasimst WHERE fv_nomutasi IN ({nodo_in})
-        UNION ALL
-        SELECT fv_nomutasi, fd_tgltransaksi FROM gis_db.t_mutasibzmst WHERE fv_nomutasi IN ({nodo_in})
+    """
+    # Status receive terkini: tabel tracking di-upsert pagi (06:10), toko bisa receive sesudahnya
+    query_rcv = f"""
+        SELECT fc_nosj FROM gis_db.t_receivingmst WHERE fc_nosj IN ({nodo_in})
+        UNION
+        SELECT fc_nosj FROM gis_db.t_receivingbzmst WHERE fc_nosj IN ({nodo_in})
     """
     with get_engine('write') as engine:
         df_tgl = pd.read_sql(query_tgl, engine).drop_duplicates('nodo')
+        df_rcv = pd.read_sql(query_rcv, engine)
         df_exp = pd.read_sql("SELECT fn_idexp AS fn_idexpadd, fv_nameexp AS exp_add FROM gis_db.expedition_tb", engine)
+
+    sudah_receive = df['nodo'].isin(df_rcv['fc_nosj'])
+    if sudah_receive.any():
+        print(f"ℹ️ {df.loc[sudah_receive, 'nodo'].nunique()} DO sudah di-receive toko sejak upsert, tidak diikutkan")
+    df = df[~sudah_receive]
 
     return df, df_cus, df_qty, df_tgl, df_exp
 

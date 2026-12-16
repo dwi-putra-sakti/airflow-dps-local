@@ -1772,7 +1772,8 @@ def ost_do():
 
 def export_tracking_do(start_pickup='2025-05-01'):
     """
-    Export Tracking DO (DO/DM/RT sudah pickup ekspedisi, belum receive) + Tgl Buat DO
+    Export Tracking DO (hanya DO sudah pickup ekspedisi, belum receive di toko, tanpa toko putus)
+    + Tgl Buat DO, urut Date Datang di Toko terbaru
     ke Share: /opt/share/Data Tracking Sementara/Export Tracking DO <MMDD kemarin>.xlsx
     Pengganti alur manual EDO.csv (Power BI) + code.txt.
     """
@@ -1800,6 +1801,11 @@ def export_tracking_do(start_pickup='2025-05-01'):
             .drop_duplicates('nodo'))
     df = df.merge(df_qty, left_on='nodo', right_on='fv_nodoc', how='left')
 
+    # Jangan ikutkan toko putus (fn_whconsiid > 8999). Toko putus tidak punya gudang konsinyasi
+    # sehingga fn_whconsiid2 = 0 -> fn_whconsiid tujuan diambil dari customer (fn_cusid)
+    wh_tujuan = df['fn_whconsiid2'].where(df['fn_whconsiid2'] > 0, df['fn_cusid'].map(cus_id['fn_whconsiid']))
+    df = df[~(wh_tujuan > 8999)]
+
     # Jangan ikutkan jika Toko Pengirim dan Toko Tujuan sama-sama Gudang Malang
     df = df[~((df['fn_whconsiid'] == 0) & (df['fn_whconsiid2'] == 0))]
 
@@ -1811,7 +1817,10 @@ def export_tracking_do(start_pickup='2025-05-01'):
     for c in ['fd_pickupdate', 'date_arrival', 'fd_tglreceive', 'fd_tglsistem']:
         df[c] = pd.to_datetime(df[c], errors='coerce')
 
-    df = df.sort_values(['fd_pickupdate', 'nodo'], ascending=[False, True])
+    # Urutan: Date Datang di Toko terbaru di atas (yang belum ada tanggal datang di bawah),
+    # lalu Tgl Pickup terbaru
+    df = df.sort_values(['date_arrival', 'fd_pickupdate', 'nodo'],
+                        ascending=[False, False, True], na_position='last')
     df = df.rename(columns={
         'nodo': 'NO. DO/DM/RM', 'noob': 'No. OB/MT/RT', 'tgl_buat': 'Tgl Buat DO',
         'fd_pickupdate': 'Tgl Pickup', 'fv_nameexp': 'Expedisi', 'exp_add': 'Exp Add',
