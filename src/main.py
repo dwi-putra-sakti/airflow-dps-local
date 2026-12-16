@@ -1793,8 +1793,11 @@ def export_tracking_do(start_pickup='2025-05-01'):
     df['toko_pengirim'] = df['fn_whconsiid'].map(cus_wh['fv_toko'])
     for src, dst in [('fc_code', 'fc_code'), ('fv_toko', 'toko_tujuan'), ('fv_spv', 'fv_spv')]:
         df[dst] = df['fn_whconsiid2'].map(cus_wh[src]).fillna(df['fn_cusid'].map(cus_id[src]))
-    # 1 DO bisa tercatat >1 baris (beda whconsiid2) -> ambil satu baris per DO
-    df = df.drop_duplicates('nodo')
+    # 1 DO bisa tercatat >1 baris (beda whconsiid2 / versi data kedatangan) -> ambil satu
+    # baris per DO, utamakan baris yang sudah punya tanggal datang (terbaru)
+    df['date_arrival'] = pd.to_datetime(df['date_arrival'], errors='coerce')
+    df = (df.sort_values('date_arrival', ascending=False, na_position='last', kind='stable')
+            .drop_duplicates('nodo'))
     df = df.merge(df_qty, left_on='nodo', right_on='fv_nodoc', how='left')
 
     # Jangan ikutkan jika Toko Pengirim dan Toko Tujuan sama-sama Gudang Malang
