@@ -162,7 +162,8 @@ def define_sql_types(df):
             sql_types[col] = Integer
         # Jika kolom diawali 'fv'
         elif col.startswith('fv'):
-            max_length = df[col].astype(str).map(len).max()
+            raw_max = col_data.fillna('').astype(str).str.len().max()
+            max_length = 0 if pd.isna(raw_max) else int(raw_max)
             if max_length > 255:
                 sql_types[col] = Text
             else:
@@ -400,7 +401,7 @@ def get_stock_data(base_path, start_year, end_year):
 
 
 def test_get_stock_data():
-    base_path = '/opt/share/PB DB/pb_stock_may_25.xlsx'
+    base_path = convert_to_local_path('/opt/share/PB DB/pb_stock_may_25.xlsx')
     print("Base path:", base_path)
     print(os.path.exists(base_path))
     # stock_files = generate_stock_files(base_path, start_year, end_year)
@@ -425,7 +426,20 @@ def merge_and_calculate(sales_data, stock_data, start_year, end_year):
 
     # Hitung total stok per bulan
     for i, month in enumerate(months):
-        next_month_stock = f'stock {months[i+1]}' if i < len(months) - 1 else None
+        if i < len(months) - 1:
+            next_month_stock = f'stock {months[i+1]}'
+        elif month.startswith('dec_'):
+            year_sfx = month.split('_')[1]
+            at_col = f'stock at_{year_sfx}'
+            next_jan_col = f"stock jan_{str(int('20' + year_sfx) + 1)[-2:]}"
+            if at_col in combined_data.columns:
+                next_month_stock = at_col
+            elif next_jan_col in combined_data.columns:
+                next_month_stock = next_jan_col
+            else:
+                next_month_stock = None
+        else:
+            next_month_stock = None
         qty_col = f'qty_{month}'
         combined_data[f'total_stock_{month}'] = combined_data.get(next_month_stock, 0) + combined_data.get(qty_col, 0)
 
@@ -480,17 +494,22 @@ def merge_and_calculate(sales_data, stock_data, start_year, end_year):
     combined_data['fv_artsizecode'] = combined_data['fv_artsizecode'].str.upper().str.replace(r'BBRD103V042333-', 'BBRD103V042333')
 
     # Ambil data retur
-    df_retur = df__retur(start_year)
-    # Mengubah nilai qty menjadi negatif
+    df_retur = df__retur(start_year, end_year)
+    # Mengubah nilai qty menjadi positif
     df_retur['qty'] = pd.to_numeric(df_retur['qty'], errors='coerce') * -1
+    df_retur['fn_whconsiid'] = pd.to_numeric(df_retur['fn_whconsiid'], errors='coerce').fillna(0).astype('int64')
+    df_retur['fv_artsizecode'] = df_retur['fv_artsizecode'].astype(str).str.strip().str.upper().str.replace('BBRD103V042333-', 'BBRD103V042333')
 
     # Merge data retur dengan data utama
+    combined_data['fn_whconsiid'] = pd.to_numeric(combined_data['fn_whconsiid'], errors='coerce').fillna(0).astype('int64')
+    combined_data['fv_artsizecode'] = combined_data['fv_artsizecode'].astype(str).str.strip().str.upper().str.replace('BBRD103V042333-', 'BBRD103V042333')
     combined_data = pd.merge(combined_data, df_retur, on=['fn_whconsiid', 'fv_artsizecode'], how='left')
     combined_data['qty'] = combined_data['qty'].fillna(0)
 
     # Bersihkan data (hapus baris jika semua kolom = 0)
-    combined_data['min'] = combined_data[stock_cols + ['total_stock']+['qty']].min(axis=1)
-    combined_data['max'] = combined_data[stock_cols + ['total_stock']+['qty']].max(axis=1)
+    filter_cols = list(dict.fromkeys(stock_cols + ([last_stock_col] if last_stock_col else []) + ['total_stock', 'qty']))
+    combined_data['min'] = combined_data[filter_cols].min(axis=1)
+    combined_data['max'] = combined_data[filter_cols].max(axis=1)
     combined_data = combined_data[(combined_data['min'] != 0) | (combined_data['max'] != 0)]
     return combined_data
 
@@ -508,73 +527,81 @@ def merge_detail(final_data, stock_data, start_year, end_year):
     rename_columns = {'qty': 'fn_qty_retur'}
     month_names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
 
-    current_year = datetime.now().year
-    current_month = min(datetime.now().month + 1, 12)
-    # last_stock_col = None  # Variabel untuk menyimpan kolom stock terakhir
+    now = datetime.now()
+    current_year = now.year
 
     for year in range(start_year, end_year + 1):
-        last_month = current_month if year == current_year else 12  # Sampai bulan saat ini di tahun berjalan
-        stock_at_col = f"stock at_{str(year)[-2:]}"
-        has_stock_at = stock_at_col in stock_data.columns
+        year_sfx = str(year)[-2:]
+        next_year_sfx = str(year + 1)[-2:]
 
-        for month in range(1, last_month + 1):
-            month_str = f"{month_names[month-1]}_{str(year)[-2:]}"  # Format jan_25, feb_25, dst.
-            col_prefix = f'{month:02d}'
-            
-            stock_col = f'stock {month_str}'
+        stock_at_col = None
+        if f"stock at_{year_sfx}" in stock_data.columns:
+            stock_at_col = f"stock at_{year_sfx}"
+        elif f"stock jan_{next_year_sfx}" in stock_data.columns and year == end_year:
+            stock_at_col = f"stock jan_{next_year_sfx}"
+        has_stock_at = stock_at_col is not None
 
-            if has_stock_at:
-                # Jika ada stock_at (bulan 13), seluruh bulan 1 s.d. last_month adalah kolom bulanan
+        if has_stock_at:
+            # Tahun penuh / bulan Desember: seluruh bulan 01 s.d. 12 diikuti fn_stock_at setelah fn_qty_12
+            for month in range(1, 13):
+                month_str = f"{month_names[month-1]}_{year_sfx}"
+                col_prefix = f'{month:02d}'
+                stock_col = f'stock {month_str}'
                 total_stock_col = f'total_stock_{month_str}'
                 qty_col = f'qty_{month_str}'
-                
+
                 columns.extend([stock_col, total_stock_col, qty_col])
                 rename_columns.update({
-                    qty_col: f'fn_qty_{col_prefix}',
                     stock_col: f'fn_stock_{col_prefix}',
-                    total_stock_col: f'fn_ts_{col_prefix}'
-                })
-            else:
-                # Hanya menyimpan stock bulan terakhir jika tidak ada stock_at
-                if month == last_month:
-                    columns.append(stock_col)
-                    rename_columns[stock_col] = 'fn_stock_at'
-                else:
-                    total_stock_col = f'total_stock_{month_str}'
-                    qty_col = f'qty_{month_str}'
-                    
-                    columns.extend([stock_col, total_stock_col, qty_col])
-                    rename_columns.update({
-                        qty_col: f'fn_qty_{col_prefix}',
-                        stock_col: f'fn_stock_{col_prefix}',
-                        total_stock_col: f'fn_ts_{col_prefix}'
-                    })
-            
-            if month == 12:
-                available_stock_cols = [col for col in stock_data.columns if col.startswith('stock ')]
-
-                # Pilih kolom stok terakhir (sesuai urutan bulan)
-                if available_stock_cols:
-                    last_stock_col = (available_stock_cols)[-1]  # Ambil stok terakhir berdasarkan nama kolom
-                else:
-                    last_stock_col = None  # Jika tidak ada stok, gunakan None
-                
-                total_stock_dec = f'total_stock_dec_{str(year)[-2:]}'
-                qty_dec = f'qty_dec_{str(year)[-2:]}'
-                stock_dec = f'stock dec_{str(year)[-2:]}'
-                columns.extend([total_stock_dec, qty_dec, last_stock_col])
-                rename_columns.update({
-                    stock_dec: 'fn_stock_12',
-                    total_stock_dec: 'fn_ts_12',
-                    qty_dec: 'fn_qty_12',
-                    last_stock_col: 'fn_stock_at'
+                    total_stock_col: f'fn_ts_{col_prefix}',
+                    qty_col: f'fn_qty_{col_prefix}',
                 })
 
-        if has_stock_at and stock_at_col not in columns:
             columns.append(stock_at_col)
             rename_columns[stock_at_col] = 'fn_stock_at'
-    # additional condition
-    columns.extend([])
+        elif year == current_year and now.month < 12:
+            # Bulan berjalan Jan s.d. Nov: bulan 1..M lengkap, lalu stok bulan M+1 menjadi fn_stock_at
+            active_months = now.month
+            for month in range(1, active_months + 1):
+                month_str = f"{month_names[month-1]}_{year_sfx}"
+                col_prefix = f'{month:02d}'
+                stock_col = f'stock {month_str}'
+                total_stock_col = f'total_stock_{month_str}'
+                qty_col = f'qty_{month_str}'
+
+                columns.extend([stock_col, total_stock_col, qty_col])
+                rename_columns.update({
+                    stock_col: f'fn_stock_{col_prefix}',
+                    total_stock_col: f'fn_ts_{col_prefix}',
+                    qty_col: f'fn_qty_{col_prefix}',
+                })
+
+            end_stock_col = f"stock {month_names[active_months]}_{year_sfx}"
+            columns.append(end_stock_col)
+            rename_columns[end_stock_col] = 'fn_stock_at'
+        else:
+            # Fallback darurat jika bulan Des / tahun lampau belum memiliki stock_at terpisah
+            for month in range(1, 13):
+                month_str = f"{month_names[month-1]}_{year_sfx}"
+                col_prefix = f'{month:02d}'
+                stock_col = f'stock {month_str}'
+                total_stock_col = f'total_stock_{month_str}'
+                qty_col = f'qty_{month_str}'
+
+                columns.extend([stock_col, total_stock_col, qty_col])
+                rename_columns.update({
+                    stock_col: f'fn_stock_{col_prefix}',
+                    total_stock_col: f'fn_ts_{col_prefix}',
+                    qty_col: f'fn_qty_{col_prefix}',
+                })
+
+            available_stock_cols = [col for col in stock_data.columns if col.startswith('stock ')]
+            fallback_src = available_stock_cols[-1] if available_stock_cols else f"stock dec_{year_sfx}"
+            tmp_at_col = f"__stock_at_fallback_{year_sfx}"
+            final_data[tmp_at_col] = final_data.get(fallback_src, 0)
+            columns.append(tmp_at_col)
+            rename_columns[tmp_at_col] = 'fn_stock_at'
+
     columns.extend(['qty', 'total_stock', 'total_qty'])
     rename_columns.update({
         'total_qty': 'fn_total_sales_qty',
@@ -583,8 +610,6 @@ def merge_detail(final_data, stock_data, start_year, end_year):
     final_data = final_data[columns]
     final_data = final_data.rename(columns=rename_columns).sort_values(by='fn_whconsiid')
     final_data = final_data.loc[:, ~final_data.columns.duplicated()]
-    if month == 12:
-        final_data['fn_ts_12']=final_data['fn_ts_12']+final_data['fn_stock_at']
     return final_data
 
 def ensure_stock_columns(df, base_col='fn_stock', fallback_col='fn_stock_at', start=1, end=12):
@@ -693,7 +718,7 @@ def process_data_margin(df_trx, df_artimp, df_artred, df_atrxu, df_mrgincat, df_
 
 def get_artikel_md():
     # Load artikel data
-    file_name = f'/opt/share/For MD/FOLLOW UP 2023 (4) (5).xlsx'
+    file_name = convert_to_local_path('/opt/share/For MD/FOLLOW UP 2023 (4) (5).xlsx')
     df_nfa = pd.read_excel(file_name, sheet_name=8, header=5).dropna(how='all')
     df_nfa= df_nfa [['Article Code','Artikel/ Detail 1']]
     df_nfa=df_nfa.loc[~df_nfa['Article Code'].isnull()]
@@ -748,31 +773,58 @@ def add_detail_tok(row):
         return None
 def process_data_cus(df):
     """Memproses DataFrame sesuai aturan bisnis."""
-    df = rename_col_py_to_sql(df).sort_values(by='fn_grpcusid')
+    df = rename_col_py_to_sql(df).sort_values(by=['fn_grpcusid', 'fn_cusid'])
 
     # Update kode untuk Surabaya
     df.loc[df['fv_kota'] == 'Surabaya', 'fc_code'] = df.loc[df['fv_kota'] == 'Surabaya', 'fc_code'].replace({'MD185': 'MD185.'})
 
-    # Isi nilai null dengan nilai berurutan
+    # Isi nilai null pada fn_whconsiid dengan nilai berurutan (mulai 9000/9001, diurutkan berdasarkan fn_cusid agar konsisten)
     mask = df['fn_whconsiid'].isnull()
-    df.loc[mask, 'fn_whconsiid'] = np.arange(9000, 9000 + mask.sum())
-    # Isi `fc_codecus` yang null
+    if mask.any():
+        existing_max = df.loc[~mask, 'fn_whconsiid'].max()
+        start_id = max(9000, int(existing_max) + 1) if pd.notna(existing_max) and existing_max >= 9000 else 9000
+        null_indices = df.loc[mask].sort_values('fn_cusid').index
+        df.loc[null_indices, 'fn_whconsiid'] = np.arange(start_id, start_id + len(null_indices))
+    df['fn_whconsiid'] = df['fn_whconsiid'].astype(int)
+
+    # Bersihkan nilai '-' pada fc_codecus lalu isi yang null dengan fc_code
+    df['fc_codecus'] = df['fc_codecus'].replace('-', np.nan)
+    df.loc[df['fc_codecus'].astype(str).str.startswith('-'), 'fc_codecus'] = np.nan
     df['fc_codecus'] = df['fc_codecus'].fillna(df['fc_code'])
+    if 'fv_toko' in df.columns:
+        df.loc[df['fv_toko'].astype(str).str.startswith('RJ-FO'), 'fc_codecus'] = df['fc_code']
+
     # Tambahkan kondisi untuk `fv_configname`
     conditions = [18, 27, 74, 117, 134, 137, 151, 116]
     df.loc[df['fn_whconsiid'].isin(conditions), 'fv_configname'] = "Toko Strategis"
-    df['fv_manager']=df['fv_manager'].replace({
-        'HERU SULISTYO':'HERU S.',
-        'HERU SULISTYO & JASON LEE':'HERU S. & JASON L.',
-        'JERRY THIO':'JERRY T.'
+    df['fv_manager'] = df['fv_manager'].replace({
+        'HERU SULISTYO': 'HERU S.',
+        'HERU SULISTYO & JASON LEE': 'HERU S. & JASON L.',
+        'JERRY THIO': 'JERRY T.'
     })
     # Buat kolom `fc_codecus` unik
     df['fc_codecus'] = df['fc_codecus'].astype(str) + df.groupby('fc_codecus').cumcount().add(1).astype(str).replace('1', '')
-    
 
     df["fc_detail_tok"] = df.apply(add_detail_tok, axis=1)
-    df.loc[(df['fv_neotoko'].isnull()) & (df['fc_code'].str.startswith('BZ')), 'fv_neotoko'] = "Bazar"
-    df=df.rename(columns={'fv_configname':'fv_storetype'})
+    df['fv_neotoko'] = df['fv_neotoko'].replace('-', np.nan)
+    df.loc[(df['fv_neotoko'].isnull()) & (df['fc_code'].astype(str).str.startswith('BZ')), 'fv_neotoko'] = "Bazar"
+    df.loc[(df['fv_neotoko'].isnull()) & (df['fn_grpcusid'] == 9), 'fv_neotoko'] = "Bazar"
+    df = df.rename(columns={'fv_configname': 'fv_storetype'})
+
+    # Isi kolom teks yang masih kosong dengan '-'
+    text_fill_cols = [
+        'fv_nameemployees', 'fv_whconsiname', 'fv_neotoko', 'fv_manager',
+        'fv_chief_supervisor', 'fv_spv', 'fv_alokator', 'fv_wadir',
+        'fv_korem', 'fv_mmd', 'fv_cse_ic'
+    ]
+    for col in text_fill_cols:
+        if col in df.columns:
+            df[col] = df[col].fillna('-')
+
+    # fv_kota_umk diisi manual di DB (mapping ke master UMK): jangan ikut di-upsert
+    # agar nilai manual tidak tertimpa; baris baru otomatis NULL.
+    df = df.drop(columns=['fv_kota_umk'], errors='ignore')
+
     return df
 
 def upsert_data(engine, table_name, df, primary_key="fn_whconsiid"):
@@ -802,7 +854,7 @@ def upsert_data(engine, table_name, df, primary_key="fn_whconsiid"):
             raise Exception(f"Kolom tidak dikenali dalam tabel: {missing_cols}")
 
         # Replace NaN dengan None agar diterima MySQL
-        df = df.where(pd.notnull(df), None)
+        df = df.astype(object).where(pd.notnull(df), None)
 
         # Konversi df ke list of dict
         data = df.to_dict(orient="records")
@@ -832,6 +884,35 @@ def upsert_data(engine, table_name, df, primary_key="fn_whconsiid"):
             f.write(error_message)
     finally:
         session.close()
+
+def delete_stale_customers_pb(df, dry_run=False):
+    """
+    Hapus baris customers_pb yang fn_cusid-nya sekarang dipetakan ke gudang lain
+    (mis. gudang uji coba lama setelah customer dibuatkan gudang baru), supaya
+    satu customer hanya punya satu baris dan merge by fn_cusid tidak dobel.
+
+    Dipanggil SETELAH upsert: baris lama hanya dihapus bila gudang barunya sudah
+    ada di tabel. ID sintetis (>= 9000) tidak disentuh.
+    """
+    with get_engine('imp') as engine:
+        existing = pd.read_sql("SELECT fn_whconsiid, fn_cusid FROM customers_pb", engine)
+    existing = existing.dropna().astype('int64')
+
+    cur = df[['fn_cusid', 'fn_whconsiid']].dropna().astype('int64').drop_duplicates()
+    m = existing.merge(cur, on='fn_cusid', suffixes=('', '_baru'))
+    stale = m[
+        (m['fn_whconsiid'] != m['fn_whconsiid_baru'])
+        & (m['fn_whconsiid'] < 9000)
+        & (m['fn_whconsiid_baru'].isin(existing['fn_whconsiid']))
+    ]
+
+    if stale.empty:
+        print("✅ customers_pb: tidak ada baris gudang lama yang perlu dihapus.")
+        return stale
+    print(f"🗑️ customers_pb: baris gudang lama -> gudang baru:\n{stale.to_string(index=False)}")
+    if not dry_run:
+        delete_rows('imp', 'customers_pb', stale[['fn_whconsiid']])
+    return stale
 
 def delete_rows(engine, table_name, df_filtered, primary_key="fn_whconsiid"):
     if df_filtered is None or df_filtered.empty:
@@ -1175,6 +1256,17 @@ def get_stock_data_parquet(parquet_base, start_year, end_year, months=None):
                 f"bulan={str(month).zfill(2)}",
                 "stock.parquet"
             )
+            # Fallback bulan 13 (Stok Akhir Desember): jika bulan=13 belum ada, baca tahun={year+1}/bulan=01
+            if month == 13 and not os.path.exists(parquet_path):
+                fallback_m13 = os.path.join(
+                    parquet_base,
+                    f"tahun={year + 1}",
+                    "bulan=01",
+                    "stock.parquet"
+                )
+                if os.path.exists(fallback_m13):
+                    print(f"ℹ️ [FALLBACK M13] Menggunakan {fallback_m13} sebagai stok akhir Des {year}.")
+                    parquet_path = fallback_m13
 
             if os.path.exists(parquet_path):
                 print(f"✅ Membaca parquet: {parquet_path}")
@@ -1230,7 +1322,7 @@ def get_nodo_tglreceive(import_sql: str,year):
     if import_sql not in ['yes', 'no']:
         raise ValueError("Parameter 'import_sql' harus berupa 'yes' atau 'no'.")
 
-    base_path = r'/opt/share'
+    base_path = convert_to_local_path('/opt/share')
     found_file = None
 
     # Mapping bulan bahasa Indonesia ke bahasa Inggris (3 huruf & variasi)
@@ -1377,12 +1469,9 @@ def get_nodo_tglreceive(import_sql: str,year):
         df_final['Date of Receipt'],
         errors='coerce'
     )
-    df_final = (
-        df_final
-        # .sort_values('Date of Receipt')
-        .drop_duplicates(subset=['No. DO'], keep='last')
-        [['No. DO', 'Date of Receipt', 'Description', 'No. Tracking Number']]
-    )
+    # Catatan: duplikat TIDAK dibuang di sini karena No. DO belum seragam
+    # (tabel lama = format lengkap '.../1858', Excel = format pendek). Lihat groupby di bawah.
+    df_final = df_final[['No. DO', 'Date of Receipt', 'Description', 'No. Tracking Number']]
     # Pembaharuan do baru dan lama
     df_doread = df__domst_tb('fc_nodoc',distinct=False,where=f"and fc_nodoc like 'DO%%'")
     # df_doread = pd.read_sql(
@@ -1395,6 +1484,10 @@ def get_nodo_tglreceive(import_sql: str,year):
     df_final=df_final.merge(df_doread[['No. DO','fc_nodoc']], how='left',on='No. DO')
     df_final['No. DO']=np.where(df_final['fc_nodoc'].isna(),df_final['No. DO'],df_final['fc_nodoc'])
     df_final=df_final.drop(columns='fc_nodoc')
+    # Setelah No. DO seragam: data lama (tabel) + data baru (Excel) jadi 1 baris per DO.
+    # Ambil nilai terbaru yang tidak kosong per kolom (baris Excel ada di urutan akhir),
+    # supaya tanggal datang yang baru diisi tidak tertutup baris lama yang masih kosong.
+    df_final = df_final.groupby('No. DO', as_index=False, sort=False, dropna=False).last()
     df_final=df_final.rename({'Description':'fv_description'})
     # =========================
     # Simpan ke SQL (opsional)
@@ -1505,7 +1598,7 @@ def get_penjualan_tabel(year):
         # Pivot Table Data
         pt = pd.pivot_table(
             group,
-            index=["Toko", "Divisi", "Obral/Normal"],
+            index=["kode Toko", "Toko", "Divisi", "Obral/Normal"],
             columns="Lokasi",
             values=["Total_Rupiah", "Qty"],
             aggfunc="sum",
@@ -1518,19 +1611,21 @@ def get_penjualan_tabel(year):
         ]
 
         # --- Header Level 1 & 2 ---
-        ws.cell(row=1, column=1, value="Toko")
-        ws.cell(row=1, column=2, value="Divisi")
-        ws.cell(row=1, column=3, value="Obral / Normal")
-        ws.cell(row=1, column=4, value="Total Sales Rp")
-        ws.cell(row=1, column=5, value="Total Sales Qty")
+        ws.cell(row=1, column=1, value="Kode Toko")
+        ws.cell(row=1, column=2, value="Toko")
+        ws.cell(row=1, column=3, value="Divisi")
+        ws.cell(row=1, column=4, value="Obral / Normal")
+        ws.cell(row=1, column=5, value="Total Sales Rp")
+        ws.cell(row=1, column=6, value="Total Sales Qty")
 
         ws.merge_cells("A1:A2")
         ws.merge_cells("B1:B2")
         ws.merge_cells("C1:C2")
         ws.merge_cells("D1:D2")
         ws.merge_cells("E1:E2")
+        ws.merge_cells("F1:F2")
 
-        current_col = 6  # Dimulai dari kolom F
+        current_col = 7  # Dimulai dari kolom G
         loc_col_start = {}
 
         for loc in present_locations:
@@ -1563,35 +1658,36 @@ def get_penjualan_tabel(year):
         row_idx = 3
 
         for idx in indices:
-            toko, divisi, obral_norm = idx
+            kode_toko, toko, divisi, obral_norm = idx
 
-            ws.cell(row=row_idx, column=1, value=toko).alignment = align_left
-            ws.cell(row=row_idx, column=2, value=divisi).alignment = align_center
-            ws.cell(row=row_idx, column=3, value=obral_norm).alignment = (
+            ws.cell(row=row_idx, column=1, value=kode_toko).alignment = align_center
+            ws.cell(row=row_idx, column=2, value=toko).alignment = align_left
+            ws.cell(row=row_idx, column=3, value=divisi).alignment = align_center
+            ws.cell(row=row_idx, column=4, value=obral_norm).alignment = (
                 align_center
             )
 
-            # Formula Total Sales Rp (Kolom F ke kanan, kelipatan 2)
-            rp_cols = [get_column_letter(c) for c in range(6, max_col + 1, 2)]
+            # Formula Total Sales Rp (Kolom G ke kanan, kelipatan 2)
+            rp_cols = [get_column_letter(c) for c in range(7, max_col + 1, 2)]
             sum_rp_formula = (
                 f"=SUM(" + ",".join([f"{col}{row_idx}" for col in rp_cols]) + ")"
             )
-            ws.cell(row=row_idx, column=4, value=sum_rp_formula).number_format = (
-                "#,##0"
-            )
-            ws.cell(row=row_idx, column=4).alignment = align_right
-            ws.cell(row=row_idx, column=4).font = font_bold
-
-            # Formula Total Sales Qty (Kolom G ke kanan, kelipatan 2)
-            qty_cols = [get_column_letter(c) for c in range(7, max_col + 1, 2)]
-            sum_qty_formula = (
-                f"=SUM(" + ",".join([f"{col}{row_idx}" for col in qty_cols]) + ")"
-            )
-            ws.cell(row=row_idx, column=5, value=sum_qty_formula).number_format = (
+            ws.cell(row=row_idx, column=5, value=sum_rp_formula).number_format = (
                 "#,##0"
             )
             ws.cell(row=row_idx, column=5).alignment = align_right
             ws.cell(row=row_idx, column=5).font = font_bold
+
+            # Formula Total Sales Qty (Kolom H ke kanan, kelipatan 2)
+            qty_cols = [get_column_letter(c) for c in range(8, max_col + 1, 2)]
+            sum_qty_formula = (
+                f"=SUM(" + ",".join([f"{col}{row_idx}" for col in qty_cols]) + ")"
+            )
+            ws.cell(row=row_idx, column=6, value=sum_qty_formula).number_format = (
+                "#,##0"
+            )
+            ws.cell(row=row_idx, column=6).alignment = align_right
+            ws.cell(row=row_idx, column=6).font = font_bold
 
             # Isi Data per Lokasi
             for loc in present_locations:
@@ -1620,8 +1716,8 @@ def get_penjualan_tabel(year):
                 cell = ws.cell(row=row_idx, column=c)
                 cell.font = (
                     font_data
-                    if c > 5
-                    else (font_bold if c in [4, 5] else font_data)
+                    if c > 6
+                    else (font_bold if c in [5, 6] else font_data)
                 )
                 if is_even:
                     cell.fill = fill_zebra
@@ -1633,10 +1729,10 @@ def get_penjualan_tabel(year):
         ws.cell(row=row_idx, column=1, value="Grand Total").alignment = align_left
         ws.cell(row=row_idx, column=1).font = font_bold
         ws.merge_cells(
-            start_row=row_idx, start_column=1, end_row=row_idx, end_column=3
+            start_row=row_idx, start_column=1, end_row=row_idx, end_column=4
         )
 
-        for c in range(4, max_col + 1):
+        for c in range(5, max_col + 1):
             col_letter = get_column_letter(c)
             total_formula = f"=SUM({col_letter}3:{col_letter}{row_idx-1})"
             cell = ws.cell(row=row_idx, column=c, value=total_formula)
@@ -1649,13 +1745,13 @@ def get_penjualan_tabel(year):
             cell.fill = fill_total
             cell.border = border_total
 
-        # --- Autofit Column Width Khusus berdasarkan ISI DATA (Row 3+) untuk Kolom A, B, C, D, E ---
+        # --- Autofit Column Width Khusus berdasarkan ISI DATA (Row 3+) untuk Kolom A, B, C, D, E, F ---
         for col in ws.columns:
             col_idx = col[0].column
             col_letter = get_column_letter(col_idx)
             max_len = 0
 
-            if col_idx in [1, 2, 3, 4, 5]:
+            if col_idx in [1, 2, 3, 4, 5, 6]:
                 # HANYA hitung dari baris ke-3 sampai bawah (mengabaikan teks header row 1 & 2)
                 for cell in col[2:]:
                     if cell.value is not None:
@@ -1667,7 +1763,7 @@ def get_penjualan_tabel(year):
                             max_len = val_len
                 ws.column_dimensions[col_letter].width = max(max_len + 4, 11)
             else:
-                # Kolom F ke kanan (Lokasi): Hitung seluruh isi termasuk header
+                # Kolom G ke kanan (Lokasi): Hitung seluruh isi termasuk header
                 for cell in col:
                     if cell.value is not None:
                         val_str = str(cell.value)
@@ -1676,11 +1772,11 @@ def get_penjualan_tabel(year):
                             max_len = val_len
                 ws.column_dimensions[col_letter].width = max(max_len + 0, 12)
 
-        # Freeze Panes disesuaikan ke 'F3'
-        ws.freeze_panes = "F3"
+        # Freeze Panes disesuaikan ke 'G3'
+        ws.freeze_panes = "G3"
 
         # Simpan ke file per bulan
-        filename = fr"/opt/share/For MKT ADMIN/Laporan Penjualan By Table/Laporan Penjualan By Table {bulan} {tahun} {namabulan}.xlsx"
+        filename = convert_to_local_path(f"/opt/share/For MKT ADMIN/Laporan Penjualan By Table/Laporan Penjualan By Table {bulan} {tahun} {namabulan}.xlsx")
         wb.save(filename)
         print(f"File tersimpan: {filename}")
             # df_sum_sum=df_sum_sum[[]]
